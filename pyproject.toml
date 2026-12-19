@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dagster-docker-swarm"
-version = "0.2.3"
+version = "0.3.0"
 description = "A Dagster run launcher that executes pipeline runs as Docker Swarm services"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -24,7 +24,7 @@ classifiers = [
 ]
 dependencies = [
     "dagster>=1.9.0",
-    "docker>=7.0.0",
+    "docker>=7.1.0,<8",
     "docker-image-py>=0.1.12",
 ]
 
@@ -47,7 +47,7 @@ packages = ["src/dagster_docker_swarm"]
 # Hatchling honours this repo's .gitignore but not personal git excludes, so an
 # sdist built from a working tree would otherwise pick up local files (editor
 # settings, review notes, scratch patches). 0.2.1's sdist shipped one.
-only-include = ["src", "tests", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
+only-include = ["src", "tests", "rust", "scripts", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
 
 [tool.ruff]
 line-length = 120

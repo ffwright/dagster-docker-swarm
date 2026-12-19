@@ -229,17 +229,49 @@ the launcher removes the services of finished runs.
   included, as `env:` references rather than literal values, so the command
   carries the variable's name and not its value.
 
+## Performance & Native Rust Engine (v0.3.0+)
+
+`dagster-docker-swarm` includes an optional Rust native Docker Engine API client
+(`dagster_docker_swarm._native`, built with PyO3 `abi3-py310`) that runs socket
+I/O, minimal-projection JSON parsing, OCI image validation, and parallel service
+cleanup outside the Python GIL. When not built (or on TLS/SSH/Windows endpoints),
+the launcher falls back seamlessly to an optimized, connection-pooled `docker-py`
+backend.
+
+To compile the optional native extension locally or inside a Docker image:
+
+    python scripts/build_native.py
+
+### High-throughput configuration options
+
+    run_launcher:
+      module: dagster_docker_swarm
+      class: SwarmRunLauncher
+      config:
+        image: my-registry/my-dagster-image:latest
+        networks:
+          - my_dagster_network
+        backend: "auto"              # "auto" (native when available), "native", or "docker-py"
+        endpoint_mode: "dnsrr"       # halves overlay IP usage & eliminates IPVS VIP churn
+        secret_cache_ttl: 300        # cache Swarm secret name -> UUID mappings (0 disables)
+        health_snapshot_ttl: 5       # batch monitoring health-check bursts into 2 calls (0 disables)
+        cleanup_concurrency: 8       # parallel service removals per cleanup sweep
+        registry_auth_cache_ttl: 300 # cache docker-py registry logins per credential tuple
+
 ## Features
 
 - Launches each Dagster run as an isolated Swarm service (replicas=1, restart=none)
-- Run resume support for interrupted runs
-- Health checking via Swarm task state inspection
-- Automatic cleanup of finished runs' Swarm services via background thread
-- Private registry authentication
+- Optional Rust native Engine API client (zero-GIL keep-alive pool, parallel batch cleanup)
+- Run resume support and `get_run_worker_debug_info` (task state + demultiplexed service logs)
+- Batched short-TTL health-check snapshots with live verification on miss
+- Automatic skip-active, parallel cleanup of finished runs' Swarm services
+- `endpoint_mode: "dnsrr"` option to halve overlay IP consumption and eliminate IPVS churn
+- Batch parallel `terminate_runs(run_ids)` for bulk cancellations
+- Private registry authentication (direct `X-Registry-Auth` header encoding)
 - Volume, bind and tmpfs mounts, including NFS and other volume drivers
 - Passthrough `service_kwargs` for advanced Swarm service configuration
 - Per-code-location config via `container_context` (env vars, networks, mounts, secrets)
-- First-class Docker Swarm secrets (`SecretReference` mounted at `/run/secrets/`)
+- First-class Docker Swarm secrets (`SecretReference` mounted at `/run/secrets/`) with TTL caching and rotation retry
 
 ## Requirements
 

@@ -9,3 +9,6 @@ build/
 .ruff_cache/
 dagster-docker-swarm-plan.md
 .plans/
+rust/target/
+*.so
+*.pyd
