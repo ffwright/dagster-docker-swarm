@@ -33,7 +33,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           manylinux: "2_28"
-          args: --release --out dist --compatibility manylinux_2_28
+          args: --release --out dist
       - name: Verify wheel and run pytest (Python 3.13)
         env:
           EXPECTED_TAG: ${{ matrix.expected_tag }}
