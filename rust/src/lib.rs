@@ -111,8 +111,14 @@ impl PySwarmClient {
         })
     }
 
-    fn find_service_by_run_id(&self, py: Python<'_>, run_id: String) -> PyResult<Option<String>> {
-        py.detach(|| self.inner.find_service_by_run_id(&run_id).map_err(map_err))
+    #[pyo3(signature = (run_id, timeout_secs = None))]
+    fn find_service_by_run_id(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        timeout_secs: Option<f64>,
+    ) -> PyResult<Option<String>> {
+        py.detach(|| self.inner.find_service_by_run_id(&run_id, timeout_secs).map_err(map_err))
     }
 
     #[pyo3(signature = (service_id, timeout_secs = None))]

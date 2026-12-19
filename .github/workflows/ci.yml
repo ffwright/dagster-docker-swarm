@@ -14,18 +14,23 @@ concurrency:
 
 jobs:
   locked:
-    name: Lint and test (uv.lock)
+    name: Lint and pure-Python fallback test (uv.lock)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      - run: uv run --frozen --extra dev ruff check src tests
-      - run: uv run --frozen --extra dev pytest -q
+      - run: uv run --frozen --no-install-project --extra dev ruff check src tests
+      - env:
+          PYTHONPATH: src
+        run: |
+          uv run --frozen --no-install-project --extra dev python -c \
+            "from dagster_docker_swarm._backend import HAS_NATIVE; assert HAS_NATIVE is False, 'expected pure-Python fallback'"
+          uv run --frozen --no-install-project --extra dev pytest -q
 
   native:
-    name: Rust native extension tests
+    name: Rust native wheel build and tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,10 +39,23 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - uses: dtolnay/rust-toolchain@stable
       - run: |
-          export PYO3_PYTHON="$(uv run --frozen --extra dev which python)"
+          export PYO3_PYTHON="$(uv run --frozen --no-install-project --extra dev which python)"
           cargo test --manifest-path rust/Cargo.toml --lib --no-default-features
-      - run: uv run --frozen --extra dev python scripts/build_native.py
-      - run: uv run --frozen --extra dev pytest -q
+      - name: Build manylinux_2_28 abi3-py310 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64
+          manylinux: "2_28"
+          args: --release --out dist --compatibility manylinux_2_28
+      - name: Verify built wheel tag and run pytest against installed wheel
+        run: |
+          WHEEL="$(ls dist/dagster_docker_swarm-*-cp310-abi3-manylinux_2_28_x86_64.whl)"
+          echo "Verified wheel: $WHEEL"
+          uv venv --python 3.13 .wheel-venv
+          uv pip install --python .wheel-venv/bin/python "$WHEEL" "pytest>=8.0"
+          .wheel-venv/bin/python -c \
+            "from dagster_docker_swarm import SwarmRunLauncher; from dagster_docker_swarm._backend import HAS_NATIVE; assert HAS_NATIVE is True, 'native extension missing from wheel'"
+          .wheel-venv/bin/pytest -q
 
   compatibility:
     # The oldest row installs the lowest versions pyproject.toml allows
@@ -61,6 +79,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: dtolnay/rust-toolchain@stable
       - env:
           PYTHON: ${{ matrix.python }}
           RESOLUTION: ${{ matrix.resolution }}

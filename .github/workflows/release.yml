@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64
+            expected_tag: manylinux_2_28_x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64
+            expected_tag: manylinux_2_28_aarch64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Build wheel (${{ matrix.expected_tag }})
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: "2_28"
+          args: --release --out dist --compatibility manylinux_2_28
+      - name: Verify wheel and run pytest (Python 3.13)
+        env:
+          EXPECTED_TAG: ${{ matrix.expected_tag }}
+        run: |
+          WHEEL="$(ls dist/dagster_docker_swarm-*-cp310-abi3-${EXPECTED_TAG}.whl)"
+          echo "Verified wheel: $WHEEL"
+          uv venv --python 3.13 .wheel-venv
+          uv pip install --python .wheel-venv/bin/python "$WHEEL" "pytest>=8.0"
+          .wheel-venv/bin/python -c \
+            "from dagster_docker_swarm import SwarmRunLauncher; from dagster_docker_swarm._backend import HAS_NATIVE; assert HAS_NATIVE is True, 'native extension missing from wheel'"
+          .wheel-venv/bin/pytest -q
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: dist/*.whl
+
+  macos:
+    name: macOS (aarch64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Build wheel (macosx arm64)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: aarch64-apple-darwin
+          args: --release --out dist
+      - name: Verify wheel and run pytest (Python 3.13)
+        run: |
+          WHEEL="$(ls dist/dagster_docker_swarm-*-cp310-abi3-macosx_*_arm64.whl)"
+          echo "Verified wheel: $WHEEL"
+          uv venv --python 3.13 .wheel-venv
+          uv pip install --python .wheel-venv/bin/python "$WHEEL" "pytest>=8.0"
+          .wheel-venv/bin/python -c \
+            "from dagster_docker_swarm import SwarmRunLauncher; from dagster_docker_swarm._backend import HAS_NATIVE; assert HAS_NATIVE is True, 'native extension missing from wheel'"
+          .wheel-venv/bin/pytest -q
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-aarch64
+          path: dist/*.whl
+
+  sdist:
+    name: Source distribution (sdist)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - name: Verify sdist contents
+        run: |
+          SDIST="$(ls dist/dagster_docker_swarm-*.tar.gz)"
+          echo "Verified sdist: $SDIST"
+          CONTENTS="$(tar -tzf "$SDIST")"
+          for required in "rust/Cargo.toml" "src/dagster_docker_swarm/__init__.py" "tests/test_run_launcher.py" "pyproject.toml" "README.md" "LICENSE"; do
+            echo "$CONTENTS" | grep -q "/${required}$" || { echo "Missing $required in sdist"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish to PyPI
+    needs: [linux, macos, sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1

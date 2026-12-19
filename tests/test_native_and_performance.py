@@ -50,6 +50,7 @@ class _SwarmMockState:
         self.fail_next_delete_with: Optional[tuple[int, str]] = None
         self.drop_service_before_next_tasks: Optional[str] = None
         self.close_next_connection: bool = False
+        self.delay_route_event: Optional[tuple[str, threading.Event]] = None
 
     def count(self, method: str, route: str) -> int:
         with self.lock:
@@ -160,6 +161,11 @@ class _MockHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         route = _strip_ver(parsed.path)
         filters = _parse_filters(parsed.query)
+
+        with self.state.lock:
+            delay = self.state.delay_route_event
+        if delay is not None and delay[0] == route:
+            delay[1].wait(timeout=5.0)
 
         with self.state.lock:
             fail = self.state.fail_next_get_with
@@ -664,6 +670,38 @@ class TestEndToEndUnixSocketBackends:
             assert "failed" in info_no_logs
             assert "MemoryError" not in info_no_logs
         finally:
+            launcher.dispose()
+
+    @pytest.mark.parametrize(
+        ("tagged", "slow_route"),
+        [
+            (False, "/services"),
+            (True, "/tasks"),
+        ],
+    )
+    def test_debug_info_enforces_bounded_timeout(
+        self, unix_swarm_server, backend, monkeypatch, tagged, slow_route
+    ):
+        """Regression test: debug info enforces bounded timeout on both backends and label fallback."""
+        import dagster_docker_swarm.run_launcher as rl
+
+        monkeypatch.setattr(rl, "_DEBUG_INFO_TIMEOUT_SECONDS", 0.5)
+        launcher, _ = self._make_launcher(backend)
+        release = threading.Event()
+        try:
+            r = _make_run()
+            sid = unix_swarm_server.add_service(
+                {"Labels": {"dagster/run_id": r.run_id}}, task_state="running"
+            )
+            if tagged:
+                r.tags[SWARM_SERVICE_ID_TAG] = sid
+            unix_swarm_server.delay_route_event = (slow_route, release)
+            t0 = time.monotonic()
+            assert launcher.get_run_worker_debug_info(r) is None
+            elapsed = time.monotonic() - t0
+            assert elapsed < 2.0, f"expected bounded timeout, took {elapsed:.2f}s"
+        finally:
+            release.set()
             launcher.dispose()
 
     def test_h1_vanished_service_reports_not_found_and_falls_back_to_label(

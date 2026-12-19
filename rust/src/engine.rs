@@ -425,14 +425,31 @@ impl SwarmEngineClient {
             .collect())
     }
 
+    fn request_get(&self, path: &str, timeout_secs: Option<f64>) -> Result<HttpResponse, HttpError> {
+        match timeout_secs {
+            Some(t) => self.pool.request_with_timeout(
+                "GET",
+                path,
+                &[],
+                None,
+                Duration::from_secs_f64(t.max(0.5)),
+            ),
+            None => self.pool.request("GET", path, &[], None),
+        }
+    }
+
     /// Find newest service labelled `dagster/run_id=<run_id>`.
-    pub fn find_service_by_run_id(&self, run_id: &str) -> Result<Option<String>, HttpError> {
+    pub fn find_service_by_run_id(
+        &self,
+        run_id: &str,
+        timeout_secs: Option<f64>,
+    ) -> Result<Option<String>, HttpError> {
         let filter_json = json!({"label": [format!("dagster/run_id={run_id}")]}).to_string();
         let path = format!(
             "{API_PREFIX}/services?filters={}",
             percent_encode(&filter_json)
         );
-        let resp = self.pool.request("GET", &path, &[], None)?;
+        let resp = self.request_get(&path, timeout_secs)?;
         let body = check_status(resp)?;
         let svcs: Vec<ServiceProj> = serde_json::from_slice(&body)
             .map_err(|e| HttpError::Protocol(format!("Parse services list failed: {e}")))?;
@@ -454,16 +471,7 @@ impl SwarmEngineClient {
     ) -> Result<(bool, Option<String>, Option<String>), HttpError> {
         let filter_json = json!({"service": [service_id]}).to_string();
         let path = format!("{API_PREFIX}/tasks?filters={}", percent_encode(&filter_json));
-        let resp = match timeout_secs {
-            Some(t) => self.pool.request_with_timeout(
-                "GET",
-                &path,
-                &[],
-                None,
-                Duration::from_secs_f64(t.max(0.5)),
-            )?,
-            None => self.pool.request("GET", &path, &[], None)?,
-        };
+        let resp = self.request_get(&path, timeout_secs)?;
         if resp.status == 404 {
             return Ok((false, None, None));
         }
@@ -484,16 +492,7 @@ impl SwarmEngineClient {
 
         // Empty task list: verify whether the service exists at all.
         let svc_path = format!("{API_PREFIX}/services/{}", percent_encode(service_id));
-        let svc_resp = match timeout_secs {
-            Some(t) => self.pool.request_with_timeout(
-                "GET",
-                &svc_path,
-                &[],
-                None,
-                Duration::from_secs_f64(t.max(0.5)),
-            )?,
-            None => self.pool.request("GET", &svc_path, &[], None)?,
-        };
+        let svc_resp = self.request_get(&svc_path, timeout_secs)?;
         if svc_resp.status == 404 {
             return Ok((false, None, None));
         }
@@ -715,16 +714,7 @@ impl SwarmEngineClient {
             percent_encode(service_id),
             tail
         );
-        let resp = match timeout_secs {
-            Some(t) => self.pool.request_with_timeout(
-                "GET",
-                &path,
-                &[],
-                None,
-                Duration::from_secs_f64(t.max(0.5)),
-            )?,
-            None => self.pool.request("GET", &path, &[], None)?,
-        };
+        let resp = self.request_get(&path, timeout_secs)?;
         let body = check_status(resp)?;
         Ok(demux_docker_logs(&body))
     }

@@ -258,15 +258,16 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+#[derive(Debug)]
 enum SendError {
-    WriteFailed(HttpError),
+    WriteFailed { wrote_any: bool, err: HttpError },
     ReadFailed(HttpError),
 }
 
 impl SendError {
     fn into_inner(self) -> HttpError {
         match self {
-            SendError::WriteFailed(e) | SendError::ReadFailed(e) => e,
+            SendError::WriteFailed { err, .. } | SendError::ReadFailed(err) => err,
         }
     }
 }
@@ -371,7 +372,7 @@ impl HttpPool {
                 Ok(resp)
             }
             Err(err) if was_reused && should_retry_reused(method, &err) => {
-                // Reused keep-alive socket died mid-write (any method) or before status (idempotent).
+                // Reused keep-alive socket died before any byte was sent (any method) or before status (GET/HEAD).
                 let mut fresh = PooledConn::connect(&self.endpoint, timeout)?;
                 let (resp, keep_alive) =
                     send_and_read(&mut fresh, &req_buf).map_err(SendError::into_inner)?;
@@ -385,24 +386,55 @@ impl HttpPool {
     }
 }
 
+/// Decide whether a failed request on a reused keep-alive socket may be retried
+/// on a fresh connection.
+///
+/// Mutating methods (including `DELETE` and `POST`) are only retried when zero
+/// bytes were written (the idle socket was already dead before send). They are
+/// never retried after any byte left the client or after a read failure — for
+/// `DELETE`, retrying after the server already removed the service turns a
+/// successful removal into a spurious 404, causing `_terminate_native` to fail
+/// label lookup and report "Unable to find" instead of handing off to cleanup.
 fn should_retry_reused(method: &str, err: &SendError) -> bool {
     match err {
-        SendError::WriteFailed(_) => true,
+        SendError::WriteFailed { wrote_any: false, .. } => true,
+        SendError::WriteFailed { wrote_any: true, .. } => matches!(method, "GET" | "HEAD"),
         SendError::ReadFailed(HttpError::Transport(_)) => matches!(method, "GET" | "HEAD"),
         SendError::ReadFailed(_) => false,
     }
 }
 
-fn send_and_read(conn: &mut PooledConn, req_buf: &[u8]) -> Result<(HttpResponse, bool), SendError> {
-    {
-        let writer = conn.reader.get_mut();
-        writer
-            .write_all(req_buf)
-            .map_err(|e| SendError::WriteFailed(HttpError::Transport(format!("write failed: {e}"))))?;
-        writer
-            .flush()
-            .map_err(|e| SendError::WriteFailed(HttpError::Transport(format!("flush failed: {e}"))))?;
+fn write_all_tracked<W: Write>(writer: &mut W, mut buf: &[u8]) -> Result<(), SendError> {
+    let mut wrote_any = false;
+    while !buf.is_empty() {
+        match writer.write(buf) {
+            Ok(0) => {
+                return Err(SendError::WriteFailed {
+                    wrote_any,
+                    err: HttpError::Transport("write failed: unexpected EOF".to_string()),
+                });
+            }
+            Ok(n) => {
+                wrote_any = true;
+                buf = &buf[n..];
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(SendError::WriteFailed {
+                    wrote_any,
+                    err: HttpError::Transport(format!("write failed: {e}")),
+                });
+            }
+        }
     }
+    writer.flush().map_err(|e| SendError::WriteFailed {
+        wrote_any,
+        err: HttpError::Transport(format!("flush failed: {e}")),
+    })
+}
+
+fn send_and_read(conn: &mut PooledConn, req_buf: &[u8]) -> Result<(HttpResponse, bool), SendError> {
+    write_all_tracked(conn.reader.get_mut(), req_buf)?;
 
     // Read response head, skipping any interim 1xx responses (e.g. 100 Continue).
     let (status, content_length, chunked, mut connection_close) = loop {
@@ -555,4 +587,174 @@ pub fn percent_encode(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailAfterN {
+        fail_after: usize,
+        written: usize,
+    }
+
+    impl Write for FailAfterN {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.written >= self.fail_after {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"));
+            }
+            let take = buf.len().min(self.fail_after - self.written);
+            self.written += take;
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn should_retry_reused_never_retries_delete_or_post_after_send() {
+        let cases = [
+            // (method, wrote_any, is_read_transport, is_read_protocol, expected)
+            ("GET", false, false, false, true),
+            ("HEAD", false, false, false, true),
+            ("POST", false, false, false, true),
+            ("DELETE", false, false, false, true),
+            ("GET", true, false, false, true),
+            ("HEAD", true, false, false, true),
+            ("POST", true, false, false, false),
+            ("DELETE", true, false, false, false),
+            ("GET", false, true, false, true),
+            ("HEAD", false, true, false, true),
+            ("POST", false, true, false, false),
+            ("DELETE", false, true, false, false),
+            ("GET", false, false, true, false),
+            ("DELETE", false, false, true, false),
+        ];
+
+        for (method, wrote_any, is_read_transport, is_read_protocol, expected) in cases {
+            let err = if is_read_transport {
+                SendError::ReadFailed(HttpError::Transport("eof".to_string()))
+            } else if is_read_protocol {
+                SendError::ReadFailed(HttpError::Protocol("bad status".to_string()))
+            } else {
+                SendError::WriteFailed {
+                    wrote_any,
+                    err: HttpError::Transport("pipe".to_string()),
+                }
+            };
+            assert_eq!(
+                should_retry_reused(method, &err),
+                expected,
+                "method={method} wrote_any={wrote_any} read_t={is_read_transport} read_p={is_read_protocol}"
+            );
+        }
+
+        let mut before = FailAfterN { fail_after: 0, written: 0 };
+        match write_all_tracked(&mut before, b"DELETE / HTTP/1.1\r\n\r\n") {
+            Err(SendError::WriteFailed { wrote_any: false, .. }) => {}
+            other => panic!("expected WriteFailed(wrote_any=false), got {other:?}"),
+        }
+
+        let mut partial = FailAfterN { fail_after: 5, written: 0 };
+        match write_all_tracked(&mut partial, b"DELETE / HTTP/1.1\r\n\r\n") {
+            Err(SendError::WriteFailed { wrote_any: true, .. }) => {}
+            other => panic!("expected WriteFailed(wrote_any=true), got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reused_socket_drop_does_not_retry_delete_but_retries_get() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "dagster_swarm_http_test_{}_{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let retry_get_hits = Arc::new(AtomicUsize::new(0));
+        let d_hits = Arc::clone(&delete_hits);
+        let g_hits = Arc::clone(&retry_get_hits);
+
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut req_line = String::new();
+                    match reader.read_line(&mut req_line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    // Drain headers
+                    loop {
+                        let mut hdr = String::new();
+                        match reader.read_line(&mut hdr) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    if req_line.starts_with("GET /stop ") {
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = reader.get_mut().write_all(resp);
+                        return;
+                    } else if req_line.starts_with("DELETE ") {
+                        d_hits.fetch_add(1, Ordering::SeqCst);
+                        // Simulate peer dropping the connection after executing DELETE.
+                        break;
+                    } else if req_line.starts_with("GET /retry-me ") {
+                        let n = g_hits.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            // First attempt on reused socket drops before status line.
+                            break;
+                        }
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        let _ = reader.get_mut().write_all(resp);
+                    } else {
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        let _ = reader.get_mut().write_all(resp);
+                    }
+                }
+            }
+        });
+
+        let pool = HttpPool::new(
+            Endpoint::Unix(sock_path.to_string_lossy().into_owned()),
+            Duration::from_secs(2),
+            4,
+        );
+
+        // Warm keep-alive socket.
+        let warm = pool.request("GET", "/warm", &[], None).unwrap();
+        assert_eq!(warm.status, 200);
+
+        // DELETE on reused socket drops after send: MUST error, MUST NOT retry into a 404.
+        let del_err = pool.request("DELETE", "/v1.41/services/svc-1", &[], None);
+        assert!(matches!(del_err, Err(HttpError::Transport(_))));
+        assert_eq!(delete_hits.load(Ordering::SeqCst), 1);
+
+        // Re-warm and verify GET still retries transparently on a dropped reused socket.
+        let warm2 = pool.request("GET", "/warm", &[], None).unwrap();
+        assert_eq!(warm2.status, 200);
+        let retried = pool.request("GET", "/retry-me", &[], None).unwrap();
+        assert_eq!(retried.status, 200);
+        assert_eq!(retried.body, b"ok");
+        assert_eq!(retry_get_hits.load(Ordering::SeqCst), 2);
+
+        let _ = pool.request("GET", "/stop", &[], None);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(&sock_path);
+    }
 }
