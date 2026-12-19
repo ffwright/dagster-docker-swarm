@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.1
+
+### Packaging
+
+- Switched build backend from `hatchling` to `maturin` (`>=1.7,<2.0`) to build
+  prebuilt native `abi3-py310` wheels containing `dagster_docker_swarm._native`
+  while preserving pure-Python fallback to `docker-py` if `_native` is absent.
+- Added `.github/workflows/release.yml` (on `v*` tags / `workflow_dispatch`)
+  building and verifying `manylinux_2_28` (`x86_64`, `aarch64`), `macos`
+  (`aarch64`), and `sdist` artifacts with `PyO3/maturin-action`.
+- Updated `.github/workflows/ci.yml` to verify both pure-Python fallback
+  (`HAS_NATIVE is False`) and the built `manylinux_2_28_x86_64` wheel
+  (`HAS_NATIVE is True`) plus compatibility matrix builds with Rust.
+
+### Fixed
+
+- **DELETE retry race hardening (`rust/src/http.rs`)**: Tracked whether any
+  request bytes were written in `write_all_tracked` so mutating methods
+  (`DELETE`, `POST`) are only retried on reused keep-alive sockets when zero
+  bytes left the client (never on partial write, flush error, or read failure),
+  preventing a dropped response after a successful `DELETE` from turning into a
+  spurious `404`. Added unit and Unix-socket regression tests.
+- **`get_run_worker_debug_info` 5s timeout parity**: Applied
+  `_DEBUG_INFO_TIMEOUT_SECONDS` consistently across both backends, including
+  native `find_service_by_run_id` when `swarm/service_id` is absent and
+  `docker-py` service, task, log, and cold-start `/version` requests (keeping
+  `stream=False` on log reads so `docker-py` does not disable the socket
+  timeout).
+- **Mount-target deduplication (`SwarmContainerContext`)**: Merging instance
+  and per-code-location mounts now deduplicates by normalized `target` path
+  (code-location mount overrides instance mount on the same target) instead of
+  blindly concatenating and triggering Docker Swarm's `duplicate mount point`
+  rejection.
+
 ## 0.3.0
 
 ### Performance

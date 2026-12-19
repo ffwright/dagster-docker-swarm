@@ -1,10 +1,10 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "dagster-docker-swarm"
-version = "0.3.0"
+version = "0.3.1"
 description = "A Dagster run launcher that executes pipeline runs as Docker Swarm services"
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -40,14 +40,26 @@ Changelog = "https://github.com/ffwright/dagster-docker-swarm/blob/main/CHANGELO
 Repository = "https://github.com/ffwright/dagster-docker-swarm"
 Issues = "https://github.com/ffwright/dagster-docker-swarm/issues"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/dagster_docker_swarm"]
-
-[tool.hatch.build.targets.sdist]
-# Hatchling honours this repo's .gitignore but not personal git excludes, so an
-# sdist built from a working tree would otherwise pick up local files (editor
-# settings, review notes, scratch patches). 0.2.1's sdist shipped one.
-only-include = ["src", "tests", "rust", "scripts", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
+[tool.maturin]
+python-source = "src"
+module-name = "dagster_docker_swarm._native"
+manifest-path = "rust/Cargo.toml"
+features = ["extension-module"]
+# Explicitly list extra sdist files and exclude local build artifacts/editor files
+# so building from a working tree never ships untracked files (0.2.1's sdist did).
+include = [
+    { path = "tests/**/*", format = "sdist" },
+    { path = "scripts/**/*", format = "sdist" },
+    { path = "CHANGELOG.md", format = "sdist" },
+    { path = "LICENSE", format = "sdist" },
+]
+exclude = [
+    { path = "src/dagster_docker_swarm/_native*.so", format = "sdist" },
+    { path = "src/dagster_docker_swarm/_native*.pyd", format = "sdist" },
+    "**/__pycache__/**",
+    "**/*.py[cod]",
+    "**/.DS_Store",
+]
 
 [tool.ruff]
 line-length = 120

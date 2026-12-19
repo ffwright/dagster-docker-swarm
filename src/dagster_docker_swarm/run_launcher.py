@@ -1618,6 +1618,113 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
         )
         return self._evaluate_task_state(run, service_id, state, message, service.remove)
 
+    def _get_debug_info_docker_py(
+        self,
+        run: DagsterRun,
+        include_container_logs: Optional[bool],
+    ) -> Optional[str]:
+        timeout = _DEBUG_INFO_TIMEOUT_SECONDS
+        if is_docker_from_env_patched():
+            service = self._get_service(run)
+            if service is None:
+                return None
+            tasks = service.tasks()
+            if tasks:
+                latest = max(tasks, key=lambda t: parse_rfc3339_sort_key(t["UpdatedAt"]))
+                st = latest.get("Status") or {}
+                parts = [f"Swarm service {service.id}: task_state={st.get('State', 'unknown')}"]
+                if st.get("Message"):
+                    parts.append(f"message={st['Message']}")
+            else:
+                parts = [f"Swarm service {service.id}: no tasks"]
+            if include_container_logs:
+                try:
+                    logs_out = service.logs(stdout=True, stderr=True, tail=50)
+                    raw = (
+                        bytes(logs_out)
+                        if isinstance(logs_out, (bytes, bytearray))
+                        else b"".join(logs_out)
+                    )
+                    text = raw.decode("utf-8", errors="replace").strip()
+                    if text:
+                        parts.append(f"logs:\n{text}")
+                except Exception:
+                    pass
+            return "\n".join(parts)
+
+        # Reuse the pooled client if already open for the current host; otherwise
+        # open a one-shot bounded client so even GET /version cannot block for 60s.
+        host = os.environ.get("DOCKER_HOST", "")
+        owned_client: Optional[DockerClient] = None
+        client = self._docker_client
+        if client is None or self._docker_client_host != host:
+            owned_client = docker.client.from_env(timeout=timeout)
+            client = owned_client
+
+        def _get_json(path: str, *, filters: Optional[dict[str, Any]] = None) -> Any:
+            params = {"filters": docker.utils.convert_filters(filters)} if filters else None
+            url = client.api._url(path)
+            return client.api._result(client.api._get(url, params=params, timeout=timeout), True)
+
+        def _find_by_label() -> Optional[str]:
+            svcs = _get_json("/services", filters={"label": [f"dagster/run_id={run.run_id}"]})
+            if not svcs:
+                return None
+            newest = max(svcs, key=lambda s: parse_rfc3339_sort_key(s.get("CreatedAt", "")))
+            return str(newest["ID"])
+
+        try:
+            service_id = run.tags.get(SWARM_SERVICE_ID_TAG) or _find_by_label()
+            if not service_id:
+                return None
+
+            try:
+                tasks = _get_json("/tasks", filters={"service": [service_id]})
+            except docker.errors.NotFound:
+                return None
+
+            if tasks:
+                latest = max(tasks, key=lambda t: parse_rfc3339_sort_key(t.get("UpdatedAt", "")))
+                st = latest.get("Status") or {}
+                parts = [f"Swarm service {service_id}: task_state={st.get('State', 'unknown')}"]
+                if st.get("Message"):
+                    parts.append(f"message={st['Message']}")
+            else:
+                try:
+                    _get_json(f"/services/{service_id}")
+                except docker.errors.NotFound:
+                    return None
+                parts = [f"Swarm service {service_id}: no tasks"]
+
+            if include_container_logs:
+                try:
+                    # Keep stream=False so docker-py does not disable the socket timeout
+                    # inside APIClient._multiplexed_response_stream_helper.
+                    url = client.api._url("/services/{0}/logs", service_id)
+                    params = {
+                        "details": False,
+                        "follow": False,
+                        "stdout": True,
+                        "stderr": True,
+                        "since": 0,
+                        "timestamps": False,
+                        "tail": 50,
+                    }
+                    res = client.api._get(url, params=params, stream=False, timeout=timeout)
+                    raw = client.api._get_result_tty(False, res, False)
+                    text = raw.decode("utf-8", errors="replace").strip()
+                    if text:
+                        parts.append(f"logs:\n{text}")
+                except Exception:
+                    pass
+            return "\n".join(parts)
+        finally:
+            if owned_client is not None:
+                try:
+                    owned_client.close()
+                except Exception:
+                    pass
+
     def get_run_worker_debug_info(
         self,
         run: DagsterRun,
@@ -1625,16 +1732,19 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
     ) -> Optional[str]:
         """Return Swarm task state and optional tail of service logs for UI debugging.
 
-        Uses a short timeout (`_DEBUG_INFO_TIMEOUT_SECONDS`) and omits container logs
-        by default so synchronous calls inside Dagster's run monitoring loop cannot
-        block on a slow manager during mass start/cancel timeouts.
+        Uses a short timeout (`_DEBUG_INFO_TIMEOUT_SECONDS`) across both backends
+        and omits container logs by default so synchronous calls inside Dagster's
+        run monitoring loop cannot block on a slow manager during mass start/cancel
+        timeouts.
         """
         if _missing_docker_socket_path() is not None:
             return None
         try:
             if self._use_native():
                 native = self._get_native_client()
-                service_id = run.tags.get(SWARM_SERVICE_ID_TAG) or native.find_service_by_run_id(run.run_id)
+                service_id = run.tags.get(SWARM_SERVICE_ID_TAG) or native.find_service_by_run_id(
+                    run.run_id, _DEBUG_INFO_TIMEOUT_SECONDS
+                )
                 if not service_id:
                     return None
                 exists, state, msg = native.get_service_latest_task(
@@ -1656,38 +1766,7 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
                         pass
                 return "\n".join(parts)
 
-            service = self._get_service(run)
-            if service is None:
-                return None
-            tasks = service.tasks()
-            if tasks:
-                latest = max(tasks, key=lambda t: parse_rfc3339_sort_key(t["UpdatedAt"]))
-                st = latest.get("Status") or {}
-                parts = [f"Swarm service {service.id}: task_state={st.get('State', 'unknown')}"]
-                if st.get("Message"):
-                    parts.append(f"message={st['Message']}")
-            else:
-                parts = [f"Swarm service {service.id}: no tasks"]
-            if include_container_logs:
-                try:
-                    client = self._get_client()
-                    if _is_real_docker_client(client):
-                        logs_out = client.api.service_logs(
-                            service.id, stdout=True, stderr=True, tail=50, is_tty=False
-                        )
-                    else:
-                        logs_out = service.logs(stdout=True, stderr=True, tail=50)
-                    raw = (
-                        bytes(logs_out)
-                        if isinstance(logs_out, (bytes, bytearray))
-                        else b"".join(logs_out)
-                    )
-                    text = raw.decode("utf-8", errors="replace").strip()
-                    if text:
-                        parts.append(f"logs:\n{text}")
-                except Exception:
-                    pass
-            return "\n".join(parts)
+            return self._get_debug_info_docker_py(run, include_container_logs)
         except Exception:
             logger.debug("Failed to gather Swarm debug info for run %s", run.run_id, exc_info=True)
             return None

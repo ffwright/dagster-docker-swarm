@@ -12,6 +12,46 @@ _EMPTY_LIST: list[Any] = []
 _EMPTY_DICT: dict[str, Any] = {}
 
 
+def _mount_target_key(mount: dict[str, Any]) -> Optional[str]:
+    target = mount.get("target") or mount.get("Target")
+    if isinstance(target, str) and target:
+        return target.rstrip("/") or "/"
+    return None
+
+
+def _merge_mounts(
+    base_mounts: list[dict[str, Any]],
+    override_mounts: Optional[list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Merge mount lists, replacing any base mount that shares the same target path.
+
+    Docker Swarm rejects service specs with duplicate mount targets. Deduplicating
+    by normalized target lets a code location override an instance-level mount
+    (e.g. switching mount options or read-only mode) without collisions.
+    """
+    if not override_mounts:
+        return list(base_mounts)
+    if not base_mounts:
+        return list(override_mounts)
+
+    merged = list(base_mounts)
+    index_by_target: dict[str, int] = {}
+    for idx, mount in enumerate(merged):
+        key = _mount_target_key(mount)
+        if key is not None:
+            index_by_target[key] = idx
+
+    for mount in override_mounts:
+        key = _mount_target_key(mount)
+        if key is not None and key in index_by_target:
+            merged[index_by_target[key]] = mount
+        else:
+            if key is not None:
+                index_by_target[key] = len(merged)
+            merged.append(mount)
+    return merged
+
+
 class SwarmContainerContext(NamedTuple):
     """Hierarchical configuration context for Swarm services.
 
@@ -21,7 +61,8 @@ class SwarmContainerContext(NamedTuple):
 
     Merge rules:
       - registry: code-location replaces instance entirely (None preserves base)
-      - env_vars, networks, mounts, secrets: lists are concatenated
+      - env_vars, networks, secrets: lists are concatenated
+      - mounts: merged by normalized target path (code-location overrides same target)
       - service_kwargs: shallow dict merge (code-location keys win)
     """
 
@@ -37,7 +78,7 @@ class SwarmContainerContext(NamedTuple):
             registry=other.registry if other.registry is not None else self.registry,
             env_vars=[*self.env_vars, *other.env_vars] if other.env_vars else list(self.env_vars),
             networks=[*self.networks, *other.networks] if other.networks else list(self.networks),
-            mounts=[*self.mounts, *other.mounts] if other.mounts else list(self.mounts),
+            mounts=_merge_mounts(self.mounts, other.mounts),
             service_kwargs={**self.service_kwargs, **other.service_kwargs}
             if other.service_kwargs
             else dict(self.service_kwargs),
@@ -131,7 +172,7 @@ class SwarmContainerContext(NamedTuple):
             registry=cl_registry if cl_registry is not None else base_registry,
             env_vars=[*base_env, *cl_env] if cl_env else list(base_env),
             networks=[*base_nets, *cl_nets] if cl_nets else list(base_nets),
-            mounts=[*base_mounts, *cl_mounts] if cl_mounts else list(base_mounts),
+            mounts=_merge_mounts(base_mounts, cl_mounts),
             service_kwargs={**base_kwargs, **cl_kwargs} if cl_kwargs else dict(base_kwargs),
             secrets=[*base_secrets, *cl_secrets] if cl_secrets else list(base_secrets),
         )
