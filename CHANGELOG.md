@@ -28,6 +28,11 @@
   `docker-py` service, task, log, and cold-start `/version` requests (keeping
   `stream=False` on log reads so `docker-py` does not disable the socket
   timeout).
+- **Mount-target deduplication (`SwarmContainerContext`)**: Merging instance
+  and per-code-location mounts now deduplicates by normalized `target` path
+  (code-location mount overrides instance mount on the same target) instead of
+  blindly concatenating and triggering Docker Swarm's `duplicate mount point`
+  rejection.
 
 ## 0.3.0
 
