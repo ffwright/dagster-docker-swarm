@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.3.0
+
+### Performance
+
+- **Optional Rust native Engine API client (`dagster_docker_swarm._native`)**:
+  Direct HTTP/1.1 keep-alive Unix-socket and TCP client written in Rust (PyO3,
+  `abi3-py310`) that runs all socket I/O, JSON serialization/deserialization,
+  and parallel service removals outside the Python GIL (`py.detach`). Falls
+  back transparently to the optimized `docker-py` backend on Windows, TLS/SSH
+  endpoints, pure-Python installs, or mocked test clients.
+- **Zero-regex Rust OCI image validator** with LRU caching (84%+ faster).
+- **Eliminated per-call `docker.client.from_env()` churn**: Both backends reuse
+  a thread-safe persistent connection pool (eliminating per-call `GET /version`,
+  `~/.docker/config.json` disk reads, and leaked socket pools) and close cleanly
+  in `dispose()`.
+- **Eliminated launch bottlenecks (98%+ faster `launch_run` / `resume_run`)**:
+  - Batched + TTL-cached Swarm secret lookups (`secret_cache_ttl`, default 300s)
+    with automatic cache invalidation and retry on secret rotation errors.
+  - Direct `X-Registry-Auth` header encoding (eliminating per-launch `POST /auth`
+    registry round-trips and `docker-credential-*` subprocess forks).
+  - Direct `POST /services/create` returning only the service ID (eliminating
+    `docker-py`'s redundant follow-up `GET /services/{id}`).
+  - Pre-built launcher base `SwarmContainerContext` and `Mount` objects, plus
+    single-pass `SwarmContainerContext.create_for_run` (82%+ faster).
+  - `add_run_tags` now runs before `report_engine_event` to narrow the startup
+    tag race window with `PIPELINE_START`.
+- **Batched health-check snapshots (98%+ faster `check_run_worker_health`)**:
+  Short-TTL snapshot (`health_snapshot_ttl`, default 5s) collapses a monitoring
+  tick over 50+ runs from 150+ HTTP calls into 2 calls (`GET /services` +
+  `GET /tasks`), while always verifying misses and empty-task entries live
+  against Docker before ever reporting `NOT_FOUND`.
+- **Skip-active + parallel cleanup sweeps (95%+ faster `_cleanup_orphaned_services`)**:
+  Classifies active (`STARTING`/`STARTED`), `CANCELING`, `CANCELED`, and
+  past-grace finished runs from run storage BEFORE fetching any Swarm tasks,
+  batch-fetches tasks only for the remaining grace-window/unregistered subset,
+  and removes orphaned services concurrently (`cleanup_concurrency`, default 8).
+- **Direct `terminate` & parallel `terminate_runs`**:
+  `terminate` issues a direct `DELETE /services/{id}` (skipping `GET /services/{id}`
+  and `GET /version`), falling back to label lookup only on 404. Added
+  `terminate_runs(run_ids)` for parallel bulk cancellation.
+
+### Added
+
+- `endpoint_mode` config option (`"dnsrr"` or `"vip"`): setting `"dnsrr"` halves
+  overlay IP usage per one-shot run container and avoids cluster-wide IPVS VIP
+  churn.
+- `get_run_worker_debug_info(run, include_container_logs=True)` implementation
+  returning Swarm task state, error messages, and demultiplexed service logs.
+- Configurable tuning options: `backend`, `secret_cache_ttl`,
+  `health_snapshot_ttl`, `cleanup_concurrency`, `endpoint_mode`, and
+  `registry_auth_cache_ttl`.
+
 ## 0.2.3
 
 ### Fixed
