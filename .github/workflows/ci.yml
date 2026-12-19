@@ -41,7 +41,7 @@ jobs:
 
   compatibility:
     # The oldest row installs the lowest versions pyproject.toml allows
-    # (dagster 1.9.0, docker 7.0.0), so a raised floor is caught here.
+    # (dagster 1.9.0, docker 7.1.0), so a raised floor is caught here.
     name: Python ${{ matrix.python }} (${{ matrix.resolution }})
     runs-on: ubuntu-latest
     strategy:

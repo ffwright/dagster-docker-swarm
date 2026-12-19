@@ -24,7 +24,7 @@ classifiers = [
 ]
 dependencies = [
     "dagster>=1.9.0",
-    "docker>=7.0.0,<8",
+    "docker>=7.1.0,<8",
     "docker-image-py>=0.1.12",
 ]
 
