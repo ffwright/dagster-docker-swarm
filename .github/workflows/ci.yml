@@ -21,13 +21,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      - run: uv run --frozen --no-install-project --extra dev ruff check src tests
+      - run: uv sync --frozen --no-install-project --extra dev
+      - run: uv run --no-sync ruff check src tests
       - env:
           PYTHONPATH: src
         run: |
-          uv run --frozen --no-install-project --extra dev python -c \
+          uv run --no-sync python -c \
             "from dagster_docker_swarm._backend import HAS_NATIVE; assert HAS_NATIVE is False, 'expected pure-Python fallback'"
-          uv run --frozen --no-install-project --extra dev pytest -q
+          uv run --no-sync pytest -q
 
   native:
     name: Rust native wheel build and tests
@@ -39,7 +40,8 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - uses: dtolnay/rust-toolchain@stable
       - run: |
-          export PYO3_PYTHON="$(uv run --frozen --no-install-project --extra dev which python)"
+          uv sync --frozen --no-install-project --extra dev
+          export PYO3_PYTHON="$(uv run --no-sync which python)"
           cargo test --manifest-path rust/Cargo.toml --lib --no-default-features
       - name: Build manylinux_2_28 abi3-py310 wheel
         uses: PyO3/maturin-action@v1
