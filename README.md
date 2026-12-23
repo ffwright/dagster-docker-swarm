@@ -125,6 +125,44 @@ service is created, so launches fail fast with a named error.
           - secret_name: shared_clickhouse_password
             filename: CLICKHOUSE_PASSWORD
 
+### Placement
+
+Swarm gives a new service to the node with the fewest tasks, whatever those
+tasks do. Each run is a service of its own, so on a swarm that also hosts
+long-lived services, the node with the fewest of them can receive run after run
+until its reservations are full, while other nodes sit idle.
+
+`placement: least-reserved` has the launcher choose instead. For each run it
+takes the nodes that are ready and active, meet the run's `constraints` and have
+room for its `Reservations`, and adds a `node.id` constraint for the one with
+the most CPU left unreserved (equal nodes: the fewest tasks).
+
+    run_launcher:
+      module: dagster_docker_swarm
+      class: SwarmRunLauncher
+      config:
+        placement: least-reserved   # default: swarm
+        service_kwargs:
+          constraints:
+            - "node.role == worker"
+          resources:
+            Reservations:
+              NanoCPUs: 1000000000        # 1 CPU
+              MemoryBytes: 2147483648     # 2 GiB
+
+- Give runs a CPU reservation near what they use: reservations are the only load
+  it sees, and runs that reserve nothing are spread by task count alone.
+- A run is left to Swarm, with a warning in the log, when no node has room, when
+  Docker returns an error, or when the run asks for something the launcher does
+  not judge (a `node.ip` constraint, or reserved generic resources). It does not
+  look at volume or network plugins: if only some nodes have one a run needs,
+  say which with a constraint.
+- Launches in one process choose one at a time, each from a fresh list of the
+  swarm's nodes and running tasks plus the runs launched just before it.
+- A run whose node leaves in the moment between the choice and the start waits
+  for that node. Set `run_monitoring.start_timeout_seconds` so Dagster fails it
+  rather than leaving it waiting.
+
 ### Service cleanup
 
 A background thread removes the Swarm services of runs that no longer need them,

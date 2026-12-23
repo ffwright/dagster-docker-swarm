@@ -3,8 +3,9 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any, Optional
 
 import dagster._check as check
@@ -42,6 +43,7 @@ from dagster_docker_swarm._backend import (
     translate_native_error,
     validate_docker_image,
 )
+from dagster_docker_swarm._placement import UnsupportedPlacementError, least_reserved_node
 from dagster_docker_swarm.container_context import SwarmContainerContext
 
 logger = logging.getLogger("dagster_docker_swarm")
@@ -53,6 +55,7 @@ _UNIX_SOCKET_SCHEMES = ("unix://", "http+unix://")
 
 _VALID_BACKENDS = frozenset(("auto", "native", "docker-py"))
 _VALID_ENDPOINT_MODES = frozenset(("vip", "dnsrr"))
+_VALID_PLACEMENTS = frozenset(("swarm", "least-reserved"))
 
 
 class _MissingDockerSocketError(Exception):
@@ -120,6 +123,7 @@ _DEFAULT_RESTART_POLICY = RestartPolicy(condition="none")
 _DEFAULT_SERVICE_MODE = ServiceMode("replicated", replicas=1)
 _DEBUG_INFO_TIMEOUT_SECONDS = 5.0
 _SNAPSHOT_FAILURE_BACKOFF_SECONDS = 2.0
+_UNLISTED_TASK_SECONDS = 10.0
 
 
 def _check_service_kwargs(service_kwargs: dict[str, Any]) -> None:
@@ -234,6 +238,13 @@ SWARM_CONFIG_SCHEMA = {
         default_value=300,
         description="Seconds to cache docker-py registry logins per credential tuple. 0 disables.",
     ),
+    "placement": Field(
+        StringSource,
+        is_required=False,
+        default_value="swarm",
+        description="Who picks a run's node: 'swarm' (the node with the fewest tasks) or 'least-reserved' "
+        "(the launcher pins the run to the node with the most unreserved CPU).",
+    ),
 }
 
 
@@ -272,6 +283,7 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
         cleanup_concurrency: int = 8,
         endpoint_mode: Optional[str] = None,
         registry_auth_cache_ttl: int = 300,
+        placement: str = "swarm",
     ) -> None:
         if backend not in _VALID_BACKENDS:
             raise DagsterInvariantViolationError(
@@ -280,6 +292,10 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
         if endpoint_mode is not None and endpoint_mode not in _VALID_ENDPOINT_MODES:
             raise DagsterInvariantViolationError(
                 f"endpoint_mode must be one of {sorted(_VALID_ENDPOINT_MODES)}, got {endpoint_mode!r}"
+            )
+        if placement not in _VALID_PLACEMENTS:
+            raise DagsterInvariantViolationError(
+                f"placement must be one of {sorted(_VALID_PLACEMENTS)}, got {placement!r}"
             )
 
         self._inst_data = inst_data
@@ -296,6 +312,12 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
         self._cleanup_concurrency = max(1, int(cleanup_concurrency))
         self._endpoint_mode = endpoint_mode
         self._registry_auth_cache_ttl = max(0, int(registry_auth_cache_ttl))
+        self._placement = placement
+        # Held from choosing a node until the service exists, so that launches from
+        # several dequeue threads each see the ones before them.
+        self._placement_lock = threading.Lock()
+        # service ID -> (when created, its task as `GET /tasks` will list it)
+        self._unlisted_tasks: dict[str, tuple[float, dict[str, Any]]] = {}
 
         self._cleanup_shutdown: Optional[threading.Event] = None
         self._cleanup_thread: Optional[threading.Thread] = None
@@ -808,35 +830,37 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
             and set(service_kwargs).issubset(NATIVE_SUPPORTED_SERVICE_KWARGS)
         )
 
-        if can_native:
-            service_id = self._create_service_native(
-                run=run,
-                docker_image=docker_image,
-                command=command,
-                env_list=env_list,
-                labels=labels,
-                service_name=service_name,
-                mounts=mounts,
-                mounts_json=mounts_json,
-                networks=container_context.networks,
-                secrets=container_context.secrets,
-                service_kwargs=service_kwargs,
-                registry=container_context.registry,
-            )
-        else:
-            service_id = self._create_service_docker_py(
-                run=run,
-                docker_image=docker_image,
-                command=command,
-                env_list=env_list,
-                labels=labels,
-                service_name=service_name,
-                mounts=mounts,
-                networks=container_context.networks,
-                secrets=container_context.secrets,
-                service_kwargs=service_kwargs,
-                registry=container_context.registry,
-            )
+        with self._placed(service_kwargs, run.run_id) as service_kwargs:
+            if can_native:
+                service_id = self._create_service_native(
+                    run=run,
+                    docker_image=docker_image,
+                    command=command,
+                    env_list=env_list,
+                    labels=labels,
+                    service_name=service_name,
+                    mounts=mounts,
+                    mounts_json=mounts_json,
+                    networks=container_context.networks,
+                    secrets=container_context.secrets,
+                    service_kwargs=service_kwargs,
+                    registry=container_context.registry,
+                )
+            else:
+                service_id = self._create_service_docker_py(
+                    run=run,
+                    docker_image=docker_image,
+                    command=command,
+                    env_list=env_list,
+                    labels=labels,
+                    service_name=service_name,
+                    mounts=mounts,
+                    networks=container_context.networks,
+                    secrets=container_context.secrets,
+                    service_kwargs=service_kwargs,
+                    registry=container_context.registry,
+                )
+            self._remember_placement(service_id, service_kwargs)
 
         self._record_launched_service_in_snapshot(service_id, run.run_id)
         logger.info("Created Swarm service %s for run %s", service_id, run.run_id)
@@ -852,6 +876,68 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
             dagster_run=run,
             cls=self.__class__,
         )
+
+    @contextmanager
+    def _placed(self, service_kwargs: dict[str, Any], run_id: str) -> Iterator[dict[str, Any]]:
+        """Yield the `service_kwargs` to create a run's service with, pinned to a node if we choose it.
+
+        Placement never fails a launch: if no node can be chosen, Swarm chooses.
+        """
+        if self._placement == "swarm":
+            yield service_kwargs
+            return
+        with self._placement_lock:
+            node_id = self._choose_node(service_kwargs, run_id)
+            if node_id is None:
+                yield service_kwargs
+            else:
+                constraints = [*(service_kwargs.get("constraints") or ()), f"node.id == {node_id}"]
+                yield {**service_kwargs, "constraints": constraints}
+
+    def _remember_placement(self, service_id: str, service_kwargs: dict[str, Any]) -> None:
+        """Count a run against its node at once: Swarm lists its task a moment after the create."""
+        if self._placement == "swarm":
+            return
+        task = {
+            "Status": {"State": "new"},
+            "Spec": {
+                "Resources": service_kwargs.get("resources"),
+                "Placement": {"Constraints": service_kwargs.get("constraints")},
+            },
+        }
+        self._unlisted_tasks[service_id] = (time.monotonic(), task)
+
+    def _list_tasks(self) -> list[dict[str, Any]]:
+        """The swarm's running tasks, and those of our latest runs that it does not list yet."""
+        tasks = self._get_client().api.tasks(filters={"desired-state": "running"})
+        listed = {task["ServiceID"] for task in tasks}
+        oldest = time.monotonic() - _UNLISTED_TASK_SECONDS
+        self._unlisted_tasks = {
+            service_id: (created, task)
+            for service_id, (created, task) in self._unlisted_tasks.items()
+            if service_id not in listed and created > oldest
+        }
+        return [*tasks, *(task for _, task in self._unlisted_tasks.values())]
+
+    def _choose_node(self, service_kwargs: dict[str, Any], run_id: str) -> Optional[str]:
+        try:
+            node_id = least_reserved_node(
+                nodes=self._get_client().api.nodes(),
+                tasks=self._list_tasks(),
+                constraints=service_kwargs.get("constraints") or (),
+                reservations=(service_kwargs.get("resources") or {}).get("Reservations") or {},
+            )
+        except UnsupportedPlacementError as exc:
+            logger.warning("Leaving the placement of run %s to Swarm: the launcher cannot judge %s", run_id, exc)
+            return None
+        except Exception:
+            logger.warning("Leaving the placement of run %s to Swarm: choosing a node failed", run_id, exc_info=True)
+            return None
+        if node_id is None:
+            logger.warning("Leaving the placement of run %s to Swarm: no node has room for it", run_id)
+        else:
+            logger.info("Placing run %s on node %s", run_id, node_id)
+        return node_id
 
     def _create_service_native(
         self,
