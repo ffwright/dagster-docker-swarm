@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`placement: least-reserved`**: the launcher can pin each run to the node with
+  the most unreserved CPU that meets its constraints and has room for it. Swarm's
+  own choice, still the default (`placement: swarm`), is the node with the fewest
+  tasks, which can send run after run to one node while others are idle.
+
 ## 0.3.1
 
 ### Packaging

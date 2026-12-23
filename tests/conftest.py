@@ -38,6 +38,36 @@ def make_mock_job_code_origin(container_image=None, container_context=None):
     return origin
 
 
+GIB = 2**30
+
+
+def make_node(node_id, cpus=8, gib=32, role="worker", state="ready", availability="active", labels=None):
+    return {
+        "ID": node_id,
+        "Spec": {"Role": role, "Availability": availability, "Labels": labels},
+        "Status": {"State": state},
+        "Description": {
+            "Hostname": f"Host-{node_id}",
+            "Platform": {"OS": "linux", "Architecture": "x86_64"},
+            "Resources": {"NanoCPUs": int(cpus * 1e9), "MemoryBytes": gib * GIB},
+            "Engine": {},
+        },
+    }
+
+
+def make_task(node_id, cpus=0.0, gib=0, state="running", constraints=None, service_id="svc"):
+    task = {
+        "ServiceID": service_id,
+        "Status": {"State": state},
+        "Spec": {"Resources": {"Reservations": reserve(cpus, gib)}, "Placement": {"Constraints": constraints}},
+    }
+    return {**task, "NodeID": node_id} if node_id else task
+
+
+def reserve(cpus=1.0, gib=1):
+    return {"NanoCPUs": int(cpus * 1e9), "MemoryBytes": gib * GIB}
+
+
 @pytest.fixture
 def mock_docker_client():
     """Patch docker.client.from_env and return the mock client."""

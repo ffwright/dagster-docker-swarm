@@ -9,7 +9,7 @@ import pytest
 from dagster._core.errors import DagsterInvariantViolationError
 from dagster._core.storage.dagster_run import DagsterRunStatus
 
-from dagster_docker_swarm.container_context import DOCKER_SWARM_CONTAINER_CONTEXT_KEY
+from dagster_docker_swarm.container_context import DOCKER_SWARM_CONTAINER_CONTEXT_KEY, SwarmContainerContext
 from dagster_docker_swarm.run_launcher import (
     DEFAULT_DOCKER_SOCKET_PATH,
     SWARM_SERVICE_ID_TAG,
@@ -17,7 +17,13 @@ from dagster_docker_swarm.run_launcher import (
     _missing_docker_socket_path,
     _MissingDockerSocketError,
 )
-from tests.conftest import make_mock_job_code_origin, make_mock_run, make_mock_run_record
+from tests.conftest import (
+    make_mock_job_code_origin,
+    make_mock_run,
+    make_mock_run_record,
+    make_node,
+    make_task,
+)
 
 
 class TestSwarmRunLauncherInit:
@@ -974,6 +980,77 @@ def _mock_swarm_secret(name, secret_id=None):
     s.name = name
     s.id = secret_id or f"id-{name}"
     return s
+
+
+class TestPlacement:
+    """`placement: least-reserved` pins a run's service to a node, and never fails its launch."""
+
+    _KWARGS = {
+        "constraints": ["node.role == worker"],
+        "resources": {"Reservations": {"NanoCPUs": 1_000_000_000, "MemoryBytes": 1}},
+    }
+
+    def _created_with(self, mock_docker_client, nodes, tasks=(), **launcher_kwargs):
+        """Launch a run and return the keyword arguments its service was created with."""
+        mock_docker_client.api.nodes.side_effect = nodes if isinstance(nodes, Exception) else [nodes]
+        mock_docker_client.api.tasks.return_value = list(tasks)
+        mock_docker_client.services.create.return_value.id = "svc-1"
+        launcher = SwarmRunLauncher(cleanup_interval=0, **launcher_kwargs)
+        instance = MagicMock()  # the launcher holds only a weak reference
+        launcher.register_instance(instance)
+        context = SwarmContainerContext(service_kwargs=launcher.service_kwargs)
+        launcher._launch_service_with_command(make_mock_run(), "img:v1", ["dagster"], context)
+        return mock_docker_client.services.create.call_args.kwargs
+
+    def test_pins_the_run_beside_its_own_constraints(self, mock_docker_client):
+        nodes, tasks = [make_node("a"), make_node("b")], [make_task("a", cpus=1)]
+        created = self._created_with(
+            mock_docker_client, nodes, tasks, placement="least-reserved", service_kwargs=self._KWARGS
+        )
+        assert created["constraints"] == ["node.role == worker", "node.id == b"]
+        assert created["resources"] == self._KWARGS["resources"]
+        assert self._KWARGS["constraints"] == ["node.role == worker"]
+
+    @pytest.mark.parametrize(
+        "nodes, constraints",
+        [
+            ([make_node("a", cpus=0.5)], ["node.role == worker"]),
+            ([make_node("a")], ["node.ip == 10.0.0.1"]),
+            (docker.errors.APIError("swarm has no leader"), ["node.role == worker"]),
+        ],
+        ids=["no room", "unsupported constraint", "docker error"],
+    )
+    def test_leaves_the_run_to_swarm_when_it_cannot_choose(self, mock_docker_client, nodes, constraints):
+        kwargs = {**self._KWARGS, "constraints": constraints}
+        created = self._created_with(mock_docker_client, nodes, placement="least-reserved", service_kwargs=kwargs)
+        assert created["constraints"] == constraints
+
+    def test_a_run_counts_once_from_its_launch_on(self, mock_docker_client):
+        launcher = SwarmRunLauncher(cleanup_interval=0, placement="least-reserved", service_kwargs=self._KWARGS)
+        instance = MagicMock()  # the launcher holds only a weak reference
+        launcher.register_instance(instance)
+        mock_docker_client.api.nodes.return_value = [make_node("a", cpus=8), make_node("b", cpus=7.5)]
+        context = SwarmContainerContext(service_kwargs=self._KWARGS)
+
+        def launch(service_id, listed):
+            mock_docker_client.api.tasks.return_value = listed
+            mock_docker_client.services.create.return_value.id = service_id
+            launcher._launch_service_with_command(make_mock_run(), "img:v1", ["dagster"], context)
+            return mock_docker_client.services.create.call_args.kwargs["constraints"][-1]
+
+        assert launch("first", listed=[]) == "node.id == a"
+        assert launch("second", listed=[]) == "node.id == b"
+        # Counted twice, "first" would leave "a" with 6 CPUs against "b"'s 6.5.
+        assert launch("third", listed=[make_task("a", cpus=1, service_id="first")]) == "node.id == a"
+
+    def test_by_default_swarm_places_runs_without_a_lookup(self, mock_docker_client):
+        created = self._created_with(mock_docker_client, [make_node("a")], service_kwargs=self._KWARGS)
+        assert created["constraints"] == ["node.role == worker"]
+        mock_docker_client.api.nodes.assert_not_called()
+
+    def test_unknown_placement_is_refused(self):
+        with pytest.raises(DagsterInvariantViolationError, match="placement must be one of"):
+            SwarmRunLauncher(placement="random")
 
 
 class TestLaunchServiceWithContainerContext:
