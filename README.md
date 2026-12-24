@@ -153,9 +153,10 @@ the most CPU left unreserved (equal nodes: the fewest tasks).
 - Give runs a CPU reservation near what they use: reservations are the only load
   it sees, and runs that reserve nothing are spread by task count alone.
 - A run is left to Swarm, with a warning in the log, when no node has room, when
-  Docker returns an error, or when the run asks for something the launcher does
-  not judge (a `node.ip` constraint, or reserved generic resources). It does not
-  look at volume or network plugins: if only some nodes have one a run needs,
+  Docker returns an error or takes more than 5 seconds to answer, or when the run
+  asks for something the launcher does not judge: its own `platforms` or
+  `preferences`, a `node.ip` constraint, or reserved generic resources. It does
+  not look at volume or network plugins: if only some nodes have one a run needs,
   say which with a constraint.
 - Launches in one process choose one at a time, each from a fresh list of the
   swarm's nodes and running tasks plus the runs launched just before it.

@@ -90,20 +90,21 @@ def _parse_constraint(constraint: str) -> tuple[str, bool, str]:
 def _attribute(node: Mapping[str, Any], key: str) -> Optional[str]:
     """What `node` holds for a constraint's `key`, lower-cased because Swarm ignores case."""
     description = node["Description"]
-    if key == "node.id":
-        value = node["ID"]
-    elif key == "node.hostname":
-        value = description["Hostname"]
-    elif key == "node.role":
-        value = node["Spec"]["Role"]
-    elif key == "node.platform.os":
-        value = description["Platform"]["OS"]
-    elif key == "node.platform.arch":
-        value = description["Platform"]["Architecture"]
-    elif key.startswith("node.labels."):
-        value = (node["Spec"].get("Labels") or {}).get(key[len("node.labels.") :])
-    elif key.startswith("engine.labels."):
-        value = (description["Engine"].get("Labels") or {}).get(key[len("engine.labels.") :])
-    else:
-        raise UnsupportedPlacementError(f"constraint on {key}")
+    match key.split(".", 2):
+        case ["node", "id"]:
+            value = node["ID"]
+        case ["node", "hostname"]:
+            value = description["Hostname"]
+        case ["node", "role"]:
+            value = node["Spec"]["Role"]
+        case ["node", "platform", "os"]:
+            value = description["Platform"]["OS"]
+        case ["node", "platform", "arch"]:
+            value = description["Platform"]["Architecture"]
+        case ["node", "labels", name]:
+            value = (node["Spec"].get("Labels") or {}).get(name)
+        case ["engine", "labels", name]:
+            value = (description["Engine"].get("Labels") or {}).get(name)
+        case _:
+            raise UnsupportedPlacementError(f"constraint on {key}")
     return None if value is None else str(value).lower()
