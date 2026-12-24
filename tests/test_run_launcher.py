@@ -1088,7 +1088,7 @@ class TestPlacement:
 
 
 class TestLaunchServiceWithContainerContext:
-    """Tests for the per-code-location container_context merge flow (DAG-74)."""
+    """Tests for the per-code-location container_context merge flow."""
 
     def _make_launcher_with_instance(self, mock_docker_client, **launcher_kwargs):
         launcher_kwargs.setdefault("cleanup_interval", 0)
@@ -1221,7 +1221,7 @@ class TestLaunchServiceWithContainerContext:
 
 
 class TestLaunchServiceSecrets:
-    """Tests for secrets resolution and SecretReference attachment (DAG-74)."""
+    """Tests for secrets resolution and SecretReference attachment."""
 
     def _make_launcher_with_instance(self, mock_docker_client, **launcher_kwargs):
         launcher_kwargs.setdefault("cleanup_interval", 0)

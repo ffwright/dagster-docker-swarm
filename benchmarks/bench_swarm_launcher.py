@@ -49,29 +49,29 @@ class MockSwarmState:
         self.services: dict[str, dict[str, Any]] = {}
         self.tasks: dict[str, list[dict[str, Any]]] = {}
 
-        # Seed 30 realistic Swarm secrets (matching lakehouse + hub stack)
+        # Seed 30 realistic Swarm secrets (20 named, 10 generated)
         secret_names = [
-            "dagster_lakehouse_azure_storage_account_key",
-            "dagster_lakehouse_pii_tokenisation_salt",
-            "dagster_lakehouse_dagster_mysql_user",
-            "dagster_lakehouse_dagster_mysql_password",
-            "dagster_lakehouse_v3_user",
-            "dagster_lakehouse_v3_password",
-            "dagster_lakehouse_bare_user",
-            "dagster_lakehouse_bare_password",
-            "dagster_lakehouse_oracle_db_user",
-            "dagster_lakehouse_oracle_db_password",
-            "dagster_lakehouse_hubspot_access_token",
-            "dagster_lakehouse_aircall_api_token",
-            "dagster_lakehouse_aircall_api_key",
-            "dagster_lakehouse_zendesk_plandotcom_email",
-            "dagster_lakehouse_zendesk_plandotcom_token",
-            "dagster_lakehouse_vanguard_mysql_user",
-            "dagster_lakehouse_vanguard_mysql_password",
-            "dagster_lakehouse_elevenlabs_api_key",
-            "canary_secret",
-            "dagster_oauth2_proxy_client_secret",
-        ] + [f"dagster_extra_secret_{i}" for i in range(10)]
+            "example_storage_account_key",
+            "example_hash_key",
+            "example_dagster_db_user",
+            "example_dagster_db_password",
+            "example_source_db_user",
+            "example_source_db_password",
+            "example_secret_1",
+            "example_secret_2",
+            "example_secret_3",
+            "example_secret_4",
+            "example_secret_5",
+            "example_secret_6",
+            "example_secret_7",
+            "example_secret_8",
+            "example_secret_9",
+            "example_secret_10",
+            "example_secret_11",
+            "example_secret_12",
+            "example_secret_13",
+            "example_secret_14",
+        ] + [f"example_extra_secret_{i}" for i in range(10)]
 
         for name in secret_names:
             sid = uuid.uuid4().hex[:25]
@@ -112,10 +112,10 @@ class MockSwarmState:
                 "Labels": labels,
                 "TaskTemplate": spec.get("TaskTemplate", {
                     "ContainerSpec": {
-                        "Image": "registry.plan.com:5000/dagster-v3-order:abc1234",
+                        "Image": "registry.example.com:5000/example-job:abc1234",
                         "Args": ["dagster", "api", "execute_run", "--compressed-input-json", "x" * 600],
                         "Env": [f"VAR_{i}=value_{i}_padding_realistic" for i in range(15)],
-                        "Mounts": [{"Type": "volume", "Source": "dagster_mount_storage", "Target": "/opt/dagster/shared-data"}],
+                        "Mounts": [{"Type": "volume", "Source": "shared_volume", "Target": "/data/shared"}],
                     },
                     "Resources": {
                         "Limits": {"NanoCPUs": 4000000000, "MemoryBytes": 17179869184},
@@ -123,14 +123,14 @@ class MockSwarmState:
                     },
                     "RestartPolicy": {"Condition": "none"},
                     "Placement": {"Constraints": ["node.role == worker"]},
-                    "Networks": [{"Target": "net_dagster_001"}],
+                    "Networks": [{"Target": "net_example_001"}],
                 }),
                 "Mode": {"Replicated": {"Replicas": 1}},
                 "EndpointSpec": spec.get("EndpointSpec", {"Mode": "vip"}),
             },
             "Endpoint": {
                 "Spec": spec.get("EndpointSpec", {"Mode": "vip"}),
-                "VirtualIPs": [{"NetworkID": "net_dagster_001", "Addr": "10.0.32.42/20"}],
+                "VirtualIPs": [{"NetworkID": "net_example_001", "Addr": "10.0.0.42/24"}],
             },
         }
         task_doc = {
@@ -142,7 +142,7 @@ class MockSwarmState:
             "Spec": service_doc["Spec"]["TaskTemplate"],
             "ServiceID": svc_id,
             "Slot": 1,
-            "NodeID": "node-worker-07",
+            "NodeID": "node-1",
             "Status": {
                 "Timestamp": created_at,
                 "State": task_state,
@@ -156,8 +156,8 @@ class MockSwarmState:
             "DesiredState": "running" if task_state == "running" else "shutdown",
             "NetworksAttachments": [
                 {
-                    "Network": {"ID": "net_dagster_001", "Spec": {"Name": "dagster_network"}},
-                    "Addresses": ["10.0.32.99/20"],
+                    "Network": {"ID": "net_example_001", "Spec": {"Name": "example_network"}},
+                    "Addresses": ["10.0.0.99/24"],
                 }
             ],
         }
@@ -383,10 +383,10 @@ def start_mock_docker(state: MockSwarmState) -> tuple[ThreadingUnixHTTPServer, s
 
 def make_run(
     run_id: str | None = None,
-    job_name: str = "v3_order_silver_job",
+    job_name: str = "example_job",
     tags: dict[str, str] | None = None,
     status: DagsterRunStatus = DagsterRunStatus.STARTED,
-    container_image: str = "registry.plan.com:5000/dagster-v3-order:abc1234",
+    container_image: str = "registry.example.com:5000/example-job:abc1234",
     container_context: dict[str, Any] | None = None,
 ) -> MagicMock:
     run = MagicMock()
@@ -412,9 +412,9 @@ def make_record(run: MagicMock, end_time: float | None = None) -> MagicMock:
 
 def make_launcher(backend: str | None = None) -> tuple[SwarmRunLauncher, MagicMock]:
     kwargs: dict[str, Any] = dict(
-        image="registry.plan.com:5000/dagster-core:latest",
-        registry={"url": "registry.plan.com:5000", "username": "dagster", "password": "secret"},
-        network="dagster_network",
+        image="registry.example.com:5000/example-core:latest",
+        registry={"url": "registry.example.com:5000", "username": "dagster", "password": "secret"},
+        network="example_network",
         env_vars=[
             "DAGSTER_MYSQL_USER=dagster",
             "DAGSTER_MYSQL_PASSWORD=secret",
@@ -424,8 +424,8 @@ def make_launcher(backend: str | None = None) -> tuple[SwarmRunLauncher, MagicMo
         ],
         mounts=[
             {
-                "target": "/opt/dagster/shared-data",
-                "source": "dagster_mount_storage",
+                "target": "/data/shared",
+                "source": "shared_volume",
                 "type": "volume",
                 "driver_config": {
                     "Name": "local",
@@ -441,8 +441,8 @@ def make_launcher(backend: str | None = None) -> tuple[SwarmRunLauncher, MagicMo
             },
         },
         secrets=[
-            {"secret_name": "dagster_lakehouse_dagster_mysql_user", "filename": "DAGSTER_MYSQL_USER"},
-            {"secret_name": "dagster_lakehouse_dagster_mysql_password", "filename": "DAGSTER_MYSQL_PASSWORD"},
+            {"secret_name": "example_dagster_db_user", "filename": "DAGSTER_MYSQL_USER"},
+            {"secret_name": "example_dagster_db_password", "filename": "DAGSTER_MYSQL_PASSWORD"},
         ],
         cleanup_interval=0,
     )
@@ -466,22 +466,22 @@ def run_benchmarks(
     prev_docker_host = os.environ.get("DOCKER_HOST")
     os.environ["DOCKER_HOST"] = f"unix://{sock_path}"
 
-    spoke_context = {
+    code_location_context = {
         DOCKER_SWARM_CONTAINER_CONTEXT_KEY: {
             "env_vars": [
-                "AZURE_STORAGE_ACCOUNT_NAME=plandatalake",
-                "LAKEHOUSE_BRONZE_URL=abfss://bronze@plandatalake.dfs.core.windows.net",
-                "LAKEHOUSE_STEEL_URL=abfss://steel@plandatalake.dfs.core.windows.net",
-                "LAKEHOUSE_SILVER_URL=abfss://silver@plandatalake.dfs.core.windows.net",
-                "LAKEHOUSE_GOLD_URL=abfss://gold@plandatalake.dfs.core.windows.net",
-                "V3_HOST=v3.internal",
-                "V3_PORT=3306",
+                "STORAGE_ACCOUNT_NAME=examplestorage",
+                "STORAGE_URL_1=abfss://container1@storage.example.com",
+                "STORAGE_URL_2=abfss://container2@storage.example.com",
+                "STORAGE_URL_3=abfss://container3@storage.example.com",
+                "STORAGE_URL_4=abfss://container4@storage.example.com",
+                "SOURCE_DB_HOST=db.example.com",
+                "SOURCE_DB_PORT=3306",
             ],
             "secrets": [
-                {"secret_name": "dagster_lakehouse_azure_storage_account_key", "filename": "AZURE_STORAGE_ACCOUNT_KEY"},
-                {"secret_name": "dagster_lakehouse_pii_tokenisation_salt", "filename": "PII_TOKENISATION_SALT"},
-                {"secret_name": "dagster_lakehouse_v3_user", "filename": "V3_USER"},
-                {"secret_name": "dagster_lakehouse_v3_password", "filename": "V3_PASSWORD"},
+                {"secret_name": "example_storage_account_key", "filename": "STORAGE_ACCOUNT_KEY"},
+                {"secret_name": "example_hash_key", "filename": "HASH_KEY"},
+                {"secret_name": "example_source_db_user", "filename": "SOURCE_DB_USER"},
+                {"secret_name": "example_source_db_password", "filename": "SOURCE_DB_PASSWORD"},
             ],
             "service_kwargs": {
                 "constraints": ["node.role == worker"],
@@ -497,7 +497,7 @@ def run_benchmarks(
     launcher, instance = make_launcher(backend=backend)
     try:
         # 1. SwarmContainerContext.create_for_run (1000x)
-        sample_run = make_run(container_context=spoke_context)
+        sample_run = make_run(container_context=code_location_context)
         t0 = time.perf_counter()
         for _ in range(1000):
             SwarmContainerContext.create_for_run(sample_run, launcher)
@@ -506,7 +506,7 @@ def run_benchmarks(
 
         # 2. _get_docker_image (1000x)
         origins = [
-            make_run(container_image=f"registry.plan.com:5000/dagster-v3-spoke-{i % 20}:abc123{i % 10}").job_code_origin
+            make_run(container_image=f"registry.example.com:5000/example-job-{i % 20}:abc123{i % 10}").job_code_origin
             for i in range(1000)
         ]
         t0 = time.perf_counter()
@@ -527,7 +527,7 @@ def run_benchmarks(
             ]
             t0 = time.perf_counter()
             for _ in range(50):
-                run = make_run(container_context=spoke_context)
+                run = make_run(container_context=code_location_context)
                 ctx = MagicMock(dagster_run=run, job_code_origin=run.job_code_origin)
                 launcher.launch_run(ctx)
                 # Capture the service_id tag added to the run
@@ -550,7 +550,7 @@ def run_benchmarks(
             ]
             t0 = time.perf_counter()
             for _ in range(20):
-                run = make_run(container_context=spoke_context)
+                run = make_run(container_context=code_location_context)
                 ctx = MagicMock(dagster_run=run, job_code_origin=run.job_code_origin)
                 launcher.resume_run(ctx)
             dt = (time.perf_counter() - t0) * 1000

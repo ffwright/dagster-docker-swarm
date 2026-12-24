@@ -46,19 +46,19 @@ class TestSwarmContainerContext:
     def test_merge_mounts_deduplicates_matching_target(self):
         base = SwarmContainerContext(
             mounts=[
-                {"target": "/opt/dagster/shared-data", "source": "global_nfs", "read_only": False},
+                {"target": "/data/shared", "source": "global_volume", "read_only": False},
                 {"target": "/other", "source": "other_vol"},
             ]
         )
         override = SwarmContainerContext(
             mounts=[
-                {"target": "/opt/dagster/shared-data/", "source": "scoped_nfs", "read_only": True},
+                {"target": "/data/shared/", "source": "scoped_volume", "read_only": True},
                 {"target": "/extra", "source": "extra_vol"},
             ]
         )
         merged = base.merge(override)
         assert merged.mounts == [
-            {"target": "/opt/dagster/shared-data/", "source": "scoped_nfs", "read_only": True},
+            {"target": "/data/shared/", "source": "scoped_volume", "read_only": True},
             {"target": "/other", "source": "other_vol"},
             {"target": "/extra", "source": "extra_vol"},
         ]
@@ -137,18 +137,18 @@ class TestCreateForRun:
 
     def test_code_location_mount_overrides_instance_same_target(self):
         launcher = _make_launcher(
-            mounts=[{"target": "/opt/dagster/shared-data", "source": "global_nfs", "read_only": False}]
+            mounts=[{"target": "/data/shared", "source": "global_volume", "read_only": False}]
         )
         run = _make_run({
             DOCKER_SWARM_CONTAINER_CONTEXT_KEY: {
                 "mounts": [
-                    {"target": "/opt/dagster/shared-data", "source": "scoped_nfs", "read_only": True},
+                    {"target": "/data/shared", "source": "scoped_volume", "read_only": True},
                 ],
             },
         })
         ctx = SwarmContainerContext.create_for_run(run, launcher)
         assert ctx.mounts == [
-            {"target": "/opt/dagster/shared-data", "source": "scoped_nfs", "read_only": True},
+            {"target": "/data/shared", "source": "scoped_volume", "read_only": True},
         ]
 
     def test_code_location_registry_replaces_instance(self):

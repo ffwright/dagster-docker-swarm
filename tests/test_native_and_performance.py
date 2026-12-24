@@ -355,7 +355,7 @@ def _make_run(
     job_name: str = "my_job",
     tags: Optional[dict[str, str]] = None,
     status: DagsterRunStatus = DagsterRunStatus.STARTED,
-    image: str = "registry.plan.com:5000/dagster-v3-order:abc1234",
+    image: str = "registry.example.com:5000/example-job:abc1234",
     container_context: Optional[dict[str, Any]] = None,
 ) -> MagicMock:
     run = MagicMock()
@@ -386,8 +386,8 @@ BACKENDS = ["native", "docker-py"] if HAS_NATIVE else ["docker-py"]
 class TestEndToEndUnixSocketBackends:
     def _make_launcher(self, backend: str, **kwargs: Any) -> tuple[SwarmRunLauncher, MagicMock]:
         kwargs.setdefault("cleanup_interval", 0)
-        kwargs.setdefault("image", "registry.plan.com:5000/dagster-core:latest")
-        kwargs.setdefault("network", "dagster_network")
+        kwargs.setdefault("image", "registry.example.com:5000/example-core:latest")
+        kwargs.setdefault("network", "example_network")
         launcher = SwarmRunLauncher(backend=backend, **kwargs)
         instance = MagicMock()
         instance.get_ref.return_value = MagicMock()
@@ -399,7 +399,7 @@ class TestEndToEndUnixSocketBackends:
         unix_swarm_server.put_secret("s_two", "id-s2")
         launcher, instance = self._make_launcher(
             backend,
-            registry={"url": "registry.plan.com:5000", "username": "u", "password": "p"},
+            registry={"url": "registry.example.com:5000", "username": "u", "password": "p"},
             env_vars=["A=1"],
             mounts=[{"target": "/data", "source": "vol", "type": "volume", "read_only": True}],
             secrets=[{"secret_name": "s_one", "filename": "ONE"}],
@@ -409,7 +409,7 @@ class TestEndToEndUnixSocketBackends:
                     "Reservations": {"MemoryBytes": 2147483648, "NanoCPUs": 500000000},
                     "Limits": {"MemoryBytes": 17179869184, "NanoCPUs": 4000000000},
                 },
-                "labels": {"team": "lakehouse"},
+                "labels": {"team": "data"},
                 "stop_grace_period": 30_000_000_000,
             },
             endpoint_mode="dnsrr",
@@ -431,7 +431,7 @@ class TestEndToEndUnixSocketBackends:
             spec = unix_swarm_server.last_create_spec
             assert spec is not None
             assert spec["EndpointSpec"] == {"Mode": "dnsrr"}
-            assert spec["Labels"]["team"] == "lakehouse"
+            assert spec["Labels"]["team"] == "data"
             assert spec["Labels"]["dagster/run_id"] == run.run_id
             cs = spec["TaskTemplate"]["ContainerSpec"]
             assert cs["Args"] == ["dagster", "api", "execute_run"]
@@ -446,7 +446,7 @@ class TestEndToEndUnixSocketBackends:
             decoded = json.loads(base64.b64decode(auth_hdr))
             assert decoded["username"] == "u"
             assert decoded["password"] == "p"
-            assert decoded["serveraddress"] == "registry.plan.com:5000"
+            assert decoded["serveraddress"] == "registry.example.com:5000"
 
             # Zero redundant GET /services/{id} after create!
             assert unix_swarm_server.count("GET", "/services/{id}") == 0
@@ -894,8 +894,8 @@ def test_m1_native_and_docker_py_emit_matching_service_specs(unix_swarm_server):
     """Regression test for M1: native and docker-py produce matching TaskTemplate/Networks/Spec."""
     unix_swarm_server.put_secret("shared_sec", "id-shared")
     common = dict(
-        image="registry.plan.com:5000/dagster-core:latest",
-        networks=["dagster_network"],
+        image="registry.example.com:5000/example-core:latest",
+        networks=["example_network"],
         env_vars=["FOO=bar"],
         mounts=[{"target": "/data", "source": "vol_a", "type": "volume", "read_only": True}],
         secrets=[{"secret_name": "shared_sec", "filename": "SHARED"}],
@@ -905,7 +905,7 @@ def test_m1_native_and_docker_py_emit_matching_service_specs(unix_swarm_server):
                 "Reservations": {"MemoryBytes": 2147483648, "NanoCPUs": 500000000},
                 "Limits": {"MemoryBytes": 17179869184, "NanoCPUs": 4000000000},
             },
-            "labels": {"team": "lakehouse"},
+            "labels": {"team": "data"},
             "stop_grace_period": 30_000_000_000,
             "user": "1000:1000",
         },
@@ -982,8 +982,8 @@ class TestValidationAndConfig:
         [
             "ubuntu",
             "ubuntu:22.04",
-            "registry.plan.com:5000/dagster-v3-order:abc1234",
-            "registry.plan.com:5000/mirror/python:3.13-slim-bookworm",
+            "registry.example.com:5000/example-job-v2:abc1234",
+            "registry.example.com:5000/base/python:3.13-slim-bookworm",
             "localhost:5000/foo/bar_baz__qux:1.0.0-rc.1",
             "ghcr.io/org/repo@sha256:" + "a" * 64,
             "INVALID:::image",
