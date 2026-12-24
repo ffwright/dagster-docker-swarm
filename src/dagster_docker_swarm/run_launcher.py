@@ -122,6 +122,7 @@ _FAILED_TASK_STATES = frozenset(("failed", "rejected", "orphaned", "shutdown"))
 _DEFAULT_RESTART_POLICY = RestartPolicy(condition="none")
 _DEFAULT_SERVICE_MODE = ServiceMode("replicated", replicas=1)
 _DEBUG_INFO_TIMEOUT_SECONDS = 5.0
+_PLACEMENT_TIMEOUT_SECONDS = 5.0
 _SNAPSHOT_FAILURE_BACKOFF_SECONDS = 2.0
 _UNLISTED_TASK_SECONDS = 10.0
 
@@ -313,8 +314,8 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
         self._endpoint_mode = endpoint_mode
         self._registry_auth_cache_ttl = max(0, int(registry_auth_cache_ttl))
         self._placement = placement
-        # Held from choosing a node until the service exists, so that launches from
-        # several dequeue threads each see the ones before them.
+        # Held from choosing a node until the service pinned to it exists, so that
+        # launches from several dequeue threads each see the ones before them.
         self._placement_lock = threading.Lock()
         # service ID -> (when created, its task as `GET /tasks` will list it)
         self._unlisted_tasks: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -333,6 +334,8 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
         self._client_lock = threading.Lock()
         self._docker_client: Optional[DockerClient] = None
         self._docker_client_host: Optional[str] = None
+        self._placement_client: Optional[DockerClient] = None
+        self._placement_client_host: Optional[str] = None
         self._native_client: Optional[Any] = None
         self._native_client_host: Optional[str] = None
 
@@ -442,6 +445,13 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
                     pass
                 self._docker_client = None
                 self._docker_client_host = None
+            if self._placement_client is not None:
+                try:
+                    self._placement_client.close()
+                except Exception:
+                    pass
+                self._placement_client = None
+                self._placement_client_host = None
 
     def _use_native(self) -> bool:
         return should_use_native(self._backend)
@@ -497,6 +507,27 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
             self._docker_client = client
             self._docker_client_host = host
             return client
+
+    def _get_placement_client(self) -> DockerClient:
+        """Return a cached client whose every request, `GET /version` included, has a short timeout.
+
+        Launches wait for one another while a node is chosen, so a Docker API that
+        hangs must not hold each of them for the usual client's 60 seconds.
+        """
+        host = os.environ.get("DOCKER_HOST", "")
+        if is_docker_from_env_patched():
+            return docker.client.from_env()
+        # No _client_lock here: _get_client() can hold it for 60 seconds.
+        client = self._placement_client
+        if client is not None and self._placement_client_host == host:
+            return client
+        client = docker.client.from_env(timeout=_PLACEMENT_TIMEOUT_SECONDS)
+        with self._client_lock:
+            stale, self._placement_client = self._placement_client, client
+            self._placement_client_host = host
+        if stale is not None:
+            stale.close()
+        return client
 
     def _get_docker_image(self, job_code_origin: Any) -> str:
         docker_image = job_code_origin.repository_origin.container_image
@@ -830,7 +861,7 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
             and set(service_kwargs).issubset(NATIVE_SUPPORTED_SERVICE_KWARGS)
         )
 
-        with self._placed(service_kwargs, run.run_id) as service_kwargs:
+        with self._placed(service_kwargs, run.run_id) as placed_kwargs:
             if can_native:
                 service_id = self._create_service_native(
                     run=run,
@@ -843,7 +874,7 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
                     mounts_json=mounts_json,
                     networks=container_context.networks,
                     secrets=container_context.secrets,
-                    service_kwargs=service_kwargs,
+                    service_kwargs=placed_kwargs,
                     registry=container_context.registry,
                 )
             else:
@@ -857,10 +888,11 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
                     mounts=mounts,
                     networks=container_context.networks,
                     secrets=container_context.secrets,
-                    service_kwargs=service_kwargs,
+                    service_kwargs=placed_kwargs,
                     registry=container_context.registry,
                 )
-            self._remember_placement(service_id, service_kwargs)
+            if placed_kwargs is not service_kwargs:
+                self._remember_placement(service_id, placed_kwargs)
 
         self._record_launched_service_in_snapshot(service_id, run.run_id)
         logger.info("Created Swarm service %s for run %s", service_id, run.run_id)
@@ -888,16 +920,17 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
             return
         with self._placement_lock:
             node_id = self._choose_node(service_kwargs, run_id)
-            if node_id is None:
-                yield service_kwargs
-            else:
+            if node_id is not None:
                 constraints = [*(service_kwargs.get("constraints") or ()), f"node.id == {node_id}"]
                 yield {**service_kwargs, "constraints": constraints}
+                return
+        yield service_kwargs
 
     def _remember_placement(self, service_id: str, service_kwargs: dict[str, Any]) -> None:
-        """Count a run against its node at once: Swarm lists its task a moment after the create."""
-        if self._placement == "swarm":
-            return
+        """Count a run against its node at once: Swarm lists its task a moment after the create.
+
+        Call it with `_placement_lock` held.
+        """
         task = {
             "Status": {"State": "new"},
             "Spec": {
@@ -909,7 +942,7 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
 
     def _list_tasks(self) -> list[dict[str, Any]]:
         """The swarm's running tasks, and those of our latest runs that it does not list yet."""
-        tasks = self._get_client().api.tasks(filters={"desired-state": "running"})
+        tasks = self._get_placement_client().api.tasks(filters={"desired-state": "running"})
         listed = {task["ServiceID"] for task in tasks}
         oldest = time.monotonic() - _UNLISTED_TASK_SECONDS
         self._unlisted_tasks = {
@@ -921,8 +954,11 @@ class SwarmRunLauncher(RunLauncher, ConfigurableClass):
 
     def _choose_node(self, service_kwargs: dict[str, Any], run_id: str) -> Optional[str]:
         try:
+            own = [key for key in ("platforms", "preferences") if service_kwargs.get(key)]
+            if own:
+                raise UnsupportedPlacementError(f"its {' and '.join(own)}")
             node_id = least_reserved_node(
-                nodes=self._get_client().api.nodes(),
+                nodes=self._get_placement_client().api.nodes(),
                 tasks=self._list_tasks(),
                 constraints=service_kwargs.get("constraints") or (),
                 reservations=(service_kwargs.get("resources") or {}).get("Reservations") or {},

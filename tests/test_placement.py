@@ -52,11 +52,12 @@ def test_unusable_nodes_are_never_chosen(unusable):
         ("node.labels.pool == RUNS", "b"),
         ("node.labels.pool != runs", "a"),
         ("engine.labels.pool == runs", None),
+        ("node.labels.com.example.zone == east", "b"),
     ],
 )
 def test_constraints_are_read_as_swarm_reads_them(constraint, chosen):
     # "a" would win every tie; a missing label meets != and never ==.
-    nodes = [make_node("a", role="manager"), make_node("b", labels={"pool": "runs"})]
+    nodes = [make_node("a", role="manager"), make_node("b", labels={"pool": "runs", "com.example.zone": "east"})]
     assert choose(nodes, constraints=[constraint]) == chosen
 
 

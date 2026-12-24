@@ -1,6 +1,8 @@
 import logging
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
@@ -1024,6 +1026,38 @@ class TestPlacement:
         kwargs = {**self._KWARGS, "constraints": constraints}
         created = self._created_with(mock_docker_client, nodes, placement="least-reserved", service_kwargs=kwargs)
         assert created["constraints"] == constraints
+
+    @pytest.mark.parametrize(
+        "own",
+        [{"platforms": [("arm64", "linux")]}, {"preferences": [("spread", "node.labels.zone")]}],
+        ids=["platforms", "preferences"],
+    )
+    def test_leaves_a_run_with_its_own_placement_to_swarm(self, mock_docker_client, own):
+        kwargs = {**self._KWARGS, **own}
+        created = self._created_with(
+            mock_docker_client, [make_node("a")], placement="least-reserved", service_kwargs=kwargs
+        )
+        assert {key: created[key] for key in kwargs} == kwargs
+
+    def test_a_run_left_to_swarm_does_not_hold_up_other_launches(self, mock_docker_client):
+        launcher = SwarmRunLauncher(cleanup_interval=0, placement="least-reserved", service_kwargs=self._KWARGS)
+        instance = MagicMock()  # the launcher holds only a weak reference
+        launcher.register_instance(instance)
+        mock_docker_client.api.nodes.side_effect = docker.errors.APIError("swarm has no leader")
+        context = SwarmContainerContext(service_kwargs=self._KWARGS)
+        both_creating = threading.Barrier(2, timeout=5)
+
+        def create(**_):
+            both_creating.wait()
+            return MagicMock(id="svc-1")
+
+        mock_docker_client.services.create.side_effect = create
+
+        def launch(_):
+            launcher._launch_service_with_command(make_mock_run(), "img:v1", ["dagster"], context)
+
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(launch, range(2)))
 
     def test_a_run_counts_once_from_its_launch_on(self, mock_docker_client):
         launcher = SwarmRunLauncher(cleanup_interval=0, placement="least-reserved", service_kwargs=self._KWARGS)

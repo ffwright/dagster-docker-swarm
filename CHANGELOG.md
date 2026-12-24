@@ -7,7 +7,9 @@
 - **`placement: least-reserved`**: the launcher can pin each run to the node with
   the most unreserved CPU that meets its constraints and has room for it. Swarm's
   own choice, still the default (`placement: swarm`), is the node with the fewest
-  tasks, which can send run after run to one node while others are idle.
+  tasks, which can send run after run to one node while others are idle. A run
+  that sets its own `platforms` or `preferences` is left to Swarm, as is any run
+  when Docker takes more than 5 seconds to answer the launcher's lookups.
 
 ## 0.3.1
 

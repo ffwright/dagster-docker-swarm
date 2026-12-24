@@ -704,6 +704,27 @@ class TestEndToEndUnixSocketBackends:
             release.set()
             launcher.dispose()
 
+    def test_a_hung_node_lookup_does_not_hold_up_a_launch(self, unix_swarm_server, backend, monkeypatch):
+        import dagster_docker_swarm.run_launcher as rl
+
+        monkeypatch.setattr(rl, "_PLACEMENT_TIMEOUT_SECONDS", 0.5)
+        launcher, _ = self._make_launcher(backend, placement="least-reserved")
+        release = threading.Event()
+        unix_swarm_server.delay_route_event = ("/nodes", release)
+        try:
+            run = _make_run()
+            context = MagicMock(dagster_run=run, job_code_origin=run.job_code_origin)
+            with patch("dagster_docker_swarm.run_launcher.ExecuteRunArgs") as args:
+                args.return_value.get_command_args.return_value = ["dagster", "api", "execute_run"]
+                t0 = time.monotonic()
+                launcher.launch_run(context)
+                elapsed = time.monotonic() - t0
+            assert elapsed < 2.0, f"expected a bounded lookup, took {elapsed:.2f}s"
+            assert unix_swarm_server.last_create_spec is not None
+        finally:
+            release.set()
+            launcher.dispose()
+
     def test_h1_vanished_service_reports_not_found_and_falls_back_to_label(
         self, unix_swarm_server, backend
     ):
